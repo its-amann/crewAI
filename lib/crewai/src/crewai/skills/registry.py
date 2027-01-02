@@ -150,23 +150,43 @@ def resolve_registry_ref(
             return activate_skill(skill, source=source) if activate else skill
 
     cache = SkillCacheManager()
-    cached_path = cache.get_cached_path(org, name, version=version)
-    if cached_path is not None and (cached_path / "SKILL.md").exists():
-        # get_cached_path already matched the pin against the version the cache
-        # recorded when it stored the archive, which is authoritative. Checking
-        # the frontmatter as well would miss on every skill that doesn't declare
-        # metadata.version and re-download it on each resolution.
-        skill = _load_skill(cached_path)
+    # A cache hit is a read of an already published directory, so it must not
+    # create a lock file. That keeps a preinstalled cache usable on a read-only
+    # filesystem. Misses take the per-skill lock and check again so concurrent
+    # first use still downloads once.
+    skill = _load_cached_registry_skill(cache, org, name, version)
+    if skill is not None:
+        return activate_skill(skill, source=source) if activate else skill
+
+    with cache.exclusive(org, name):
+        skill = _load_cached_registry_skill(cache, org, name, version)
         if skill is not None:
             return activate_skill(skill, source=source) if activate else skill
 
-    return download_skill(
-        org,
-        name,
-        source=source,
-        version=version,
-        activate=activate,
-    )
+        return download_skill(
+            org,
+            name,
+            source=source,
+            version=version,
+            activate=activate,
+        )
+
+
+def _load_cached_registry_skill(
+    cache: SkillCacheManager,
+    org: str,
+    name: str,
+    version: str | None,
+) -> Skill | None:  # type: ignore[name-defined]  # noqa: F821
+    """Return the cached skill when it is present and loadable, else None."""
+    cached_path = cache.get_cached_path(org, name, version=version)
+    if cached_path is None or not (cached_path / "SKILL.md").exists():
+        return None
+    # get_cached_path already matched the pin against the version the cache
+    # recorded when it stored the archive, which is authoritative. Checking
+    # the frontmatter as well would miss on every skill that doesn't declare
+    # metadata.version and re-download it on each resolution.
+    return _load_skill(cached_path)
 
 
 def _load_skill(path: Path) -> Skill | None:  # type: ignore[name-defined]  # noqa: F821

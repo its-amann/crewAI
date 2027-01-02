@@ -6,13 +6,21 @@ One version is stored per skill (last install wins).
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import io
 import json
 import logging
 from pathlib import Path
+import secrets
+import shutil
 import tarfile
-from typing import TypedDict
+import threading
+from typing import Final, TypedDict
 import zipfile
+
+import portalocker
 
 from crewai.skills.validation import versions_match
 
@@ -22,6 +30,10 @@ _logger = logging.getLogger(__name__)
 
 _CACHE_ROOT = Path.home() / ".crewai" / "skills"
 _META_FILENAME = ".crewai_meta.json"
+_LOCK_TIMEOUT_SECONDS: Final[float] = 300.0
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[tuple[str, str, str], threading.RLock] = {}
+_LOCK_STATE = threading.local()
 
 
 class SkillMetadata(TypedDict):
@@ -29,6 +41,36 @@ class SkillMetadata(TypedDict):
     name: str
     version: str | None
     installed_at: str
+
+
+def _thread_lock_for(key: tuple[str, str, str]) -> threading.RLock:
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[key] = lock
+        return lock
+
+
+def _make_staging_dir(parent: Path, name: str) -> Path:
+    """Create a unique staging directory with ``Path.mkdir()`` permissions.
+
+    ``tempfile.mkdtemp`` always uses mode ``0o700``. Publishing that directory
+    would change the installed skill mode from the umask-filtered ``0o777``
+    that ``skill_dir.mkdir()`` previously applied. ``mkdir`` lets the kernel
+    apply the process umask, so this stays correct without reading or changing
+    the process-global umask.
+    """
+    for _ in range(256):
+        staging = parent / f".{name}.{secrets.token_hex(16)}"
+        try:
+            staging.mkdir()
+        except FileExistsError:
+            continue
+        return staging
+    raise FileExistsError(
+        f"Could not create a unique staging directory for {name!r} in {parent}"
+    )
 
 
 class SkillCacheManager:
@@ -39,6 +81,45 @@ class SkillCacheManager:
 
     def _skill_dir(self, org: str, name: str) -> Path:
         return self._root / org / name
+
+    def _lock_path(self, org: str, name: str) -> Path:
+        return self._root / org / f".{name}.lock"
+
+    def _lock_key(self, org: str, name: str) -> tuple[str, str, str]:
+        return (str(self._root.resolve()), org, name)
+
+    @contextmanager
+    def exclusive(self, org: str, name: str) -> Iterator[None]:
+        """Hold a per-skill lock that covers threads and processes.
+
+        The lock is reentrant on the same thread so resolve and store can
+        nest without deadlocking.
+        """
+        key = self._lock_key(org, name)
+        thread_lock = _thread_lock_for(key)
+        with thread_lock:
+            depths: dict[tuple[str, str, str], int] = (
+                getattr(_LOCK_STATE, "depths", None) or {}
+            )
+            held: dict[tuple[str, str, str], portalocker.Lock] = (
+                getattr(_LOCK_STATE, "held", None) or {}
+            )
+            _LOCK_STATE.depths = depths
+            _LOCK_STATE.held = held
+            if depths.get(key, 0) == 0:
+                lock_path = self._lock_path(org, name)
+                lock_path.parent.mkdir(parents=True, exist_ok=True)
+                file_lock = portalocker.Lock(lock_path, timeout=_LOCK_TIMEOUT_SECONDS)
+                file_lock.acquire()
+                held[key] = file_lock
+            depths[key] = depths.get(key, 0) + 1
+            try:
+                yield
+            finally:
+                depths[key] -= 1
+                if depths[key] == 0:
+                    held.pop(key).release()  # type: ignore[no-untyped-call]
+                    del depths[key]
 
     def get_cached_path(
         self, org: str, name: str, version: str | None = None
@@ -86,6 +167,8 @@ class SkillCacheManager:
         """Unpack an archive into the cache and write metadata.
 
         Uses tarfile with filter='data' for path-traversal protection.
+        Extraction happens in a staging directory; the published cache is
+        replaced only after the archive and metadata are complete.
 
         Args:
             org: Organisation slug.
@@ -96,35 +179,47 @@ class SkillCacheManager:
         Returns:
             Path to the stored skill directory.
         """
+        with self.exclusive(org, name):
+            return self._store_unlocked(org, name, version, archive_bytes)
+
+    def _store_unlocked(
+        self, org: str, name: str, version: str | None, archive_bytes: bytes
+    ) -> Path:
         skill_dir = self._skill_dir(org, name)
-        if skill_dir.exists():
-            import shutil
+        org_dir = skill_dir.parent
+        org_dir.mkdir(parents=True, exist_ok=True)
+        staging = _make_staging_dir(org_dir, name)
+        try:
+            self._unpack_archive(archive_bytes, staging)
+            meta: SkillMetadata = {
+                "org": org,
+                "name": name,
+                "version": version,
+                "installed_at": datetime.now(tz=timezone.utc).isoformat(),
+            }
+            (staging / _META_FILENAME).write_text(
+                json.dumps(meta, indent=2), encoding="utf-8"
+            )
+            if skill_dir.exists():
+                shutil.rmtree(skill_dir)
+            staging.rename(skill_dir)
+        except Exception:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return skill_dir
 
-            shutil.rmtree(skill_dir)
-        skill_dir.mkdir(parents=True, exist_ok=True)
-
-        import io
-
+    def _unpack_archive(self, archive_bytes: bytes, dest: Path) -> None:
+        """Extract a skill archive into *dest* with path-traversal protection."""
         try:
             with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
                 try:
-                    tf.extractall(skill_dir, filter="data")
+                    tf.extractall(dest, filter="data")
                 except TypeError:
-                    _safe_extractall(tf, skill_dir)
+                    _safe_extractall(tf, dest)
         except tarfile.TarError:
             with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
-                _safe_extract_zip(zf, skill_dir)
-
-        meta: SkillMetadata = {
-            "org": org,
-            "name": name,
-            "version": version,
-            "installed_at": datetime.now(tz=timezone.utc).isoformat(),
-        }
-        (skill_dir / _META_FILENAME).write_text(
-            json.dumps(meta, indent=2), encoding="utf-8"
-        )
-        return skill_dir
+                _safe_extract_zip(zf, dest)
 
     def list_cached(self) -> list[SkillMetadata]:
         """Return metadata for every cached skill."""
@@ -135,6 +230,8 @@ class SkillCacheManager:
             if not org_dir.is_dir():
                 continue
             for skill_dir in sorted(org_dir.iterdir()):
+                if not skill_dir.is_dir() or skill_dir.name.startswith("."):
+                    continue
                 meta_file = skill_dir / _META_FILENAME
                 if meta_file.exists():
                     try:
@@ -155,13 +252,12 @@ class SkillCacheManager:
         Returns:
             True if the cache entry existed and was removed, False otherwise.
         """
-        skill_dir = self._skill_dir(org, name)
-        if skill_dir.exists():
-            import shutil
-
-            shutil.rmtree(skill_dir)
-            return True
-        return False
+        with self.exclusive(org, name):
+            skill_dir = self._skill_dir(org, name)
+            if skill_dir.exists():
+                shutil.rmtree(skill_dir)
+                return True
+            return False
 
 
 def _safe_extractall(tf: tarfile.TarFile, dest: Path) -> None:

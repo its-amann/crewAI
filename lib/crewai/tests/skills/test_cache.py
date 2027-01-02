@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import stat
 import tarfile
 from pathlib import Path
 
@@ -61,6 +62,15 @@ class TestSkillCacheManager:
 
         retrieved = cache.get_cached_path("acme", "my-skill")
         assert retrieved == dest
+
+    def test_store_uses_default_directory_permissions(self, tmp_path: Path) -> None:
+        cache = SkillCacheManager(cache_root=tmp_path)
+        archive = _make_tar_gz({"SKILL.md": "---\nname: my-skill\n---\nHello"})
+        dest = cache.store("acme", "my-skill", "1.0.0", archive)
+
+        expected = tmp_path / "mkdir-mode"
+        expected.mkdir()
+        assert stat.S_IMODE(dest.stat().st_mode) == stat.S_IMODE(expected.stat().st_mode)
 
     def test_get_cached_path_matches_a_requested_version(self, tmp_path: Path) -> None:
         cache = SkillCacheManager(cache_root=tmp_path)
